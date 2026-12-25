@@ -1,14 +1,30 @@
 #!/usr/bin/env bash
-# Run this twice on a new PC:
-#   1. from the Arch USB stick: installs the base system
-#   2. after the first login: logs in to GitHub and starts the real installer
+# Installs a new PC. Start it from the Arch USB stick:
+#   1. It asks two questions and installs the base system.
+#   2. After the restart it continues by itself when you log in: it logs in to GitHub,
+#      downloads the private setup repo and runs the installer in there.
+# On a PC that already runs Arch it only does part 2. Options go to that installer.
 # It holds nothing private, so it can live in a public repo.
 set -euo pipefail
 
 repo=${SETUP_REPO:-arch} # name of the private repo on your GitHub account
+url=https://raw.githubusercontent.com/abereg01/installer/main/starter.sh
 
-base_config() {
-  cat <<'EOF'
+# On the new PC, until everything is installed: this script, its options, and the login hook
+self=/usr/local/bin/finish-setup
+saved=/etc/finish-setup
+hook=/etc/profile.d/finish-setup.sh
+
+yes_no() { # question, answer when you only press Enter
+  local answer
+  read -rp "$1 " answer </dev/tty
+  [[ "${answer:-$2}" == [yY]* ]]
+}
+
+# The last command below makes the new PC continue at the first login. It may never
+# fail: archinstall would stop there, before the PC can start.
+base_config() { # options for the second part
+  cat <<EOF
 {
   "archinstall-language": "English",
   "audio_config": { "audio": "pipewire" },
@@ -18,7 +34,8 @@ base_config() {
   "network_config": { "type": "nm" },
   "ntp": true,
   "packages": ["git", "github-cli", "pciutils"],
-  "swap": { "enabled": true, "algorithm": "zstd" }
+  "swap": { "enabled": true, "algorithm": "zstd" },
+  "custom_commands": ["curl -fsSL --retry 3 -o $self $url && bash $self --continue-at-login $* || true"]
 }
 EOF
 }
@@ -36,29 +53,65 @@ bigger_boot() {
 }
 
 install_base() {
+  local options=("$@")
+  if (($# == 0)); then
+    if yes_no "Add snapshots to the boot menu, to go back after a bad update? [Y/n]" y; then options+=(--boot-snapshots); fi
+    if yes_no "Is this a work PC? [y/N]" n; then options+=(--work); fi
+  fi
   bigger_boot
-  base_config >/tmp/base.json
+  base_config "${options[@]}" >/tmp/base.json
   cat <<'EOF'
 
-The menu opens next. Most of it is filled in. You still choose:
-  - Disk: pick the disk, "best-effort" layout, btrfs, with subvolumes
-  - Disk encryption: LUKS, and a passphrase
-  - Hostname, time zone, and a user account with sudo
+The menu opens next. Four things are left for you:
+  Disk configuration   Partitioning: best-effort layout, your disk, btrfs, subvolumes: yes
+                       Disk encryption: LUKS, a password, and the big partition
+  Hostname             a name for this PC
+  Authentication       User account: your name, a password, superuser: yes
+  Timezone             where you are
 
-Everything on the chosen disk is erased, so check the disk name.
+Then choose Install. EVERYTHING ON THE DISK YOU CHOOSE IS ERASED.
 EOF
   read -rp "Press Enter to continue " </dev/tty
   archinstall --config /tmp/base.json </dev/tty
-  echo "When it is finished: restart, log in, and run this script again."
+  cat <<'EOF'
+
+Finished? Take out the USB stick, restart with: reboot
+Log in with your new user. The installation continues by itself.
+EOF
+}
+
+continue_at_login() { # options
+  echo "$*" >"$saved"
+  chmod 755 "$self"
+  # Only for a person at a prompt. The desktop's login reads this folder too.
+  cat >"$hook" <<EOF
+# Continues the installation. Removed when it has finished.
+case \$- in *i*) if [ "\$(id -u)" -ge 1000 ]; then $self; fi ;; esac
+EOF
+}
+
+wait_for_internet() {
+  if command -v nm-online >/dev/null; then nm-online -q -t 20 || true; fi
+  until curl -fsS -m 10 -o /dev/null https://github.com; do
+    read -rp "No internet yet. Plug in a cable, or press Enter to choose a Wi-Fi network. " </dev/tty
+    nmtui connect </dev/tty || true
+  done
 }
 
 install_rest() {
-  local target=$HOME/$repo
+  local target=$HOME/$repo options=("$@")
+  if [[ -f "$saved" ]]; then
+    if (($# == 0)); then read -ra options <"$saved" || true; fi
+    printf '\n%s\n' "The installation continues. If it stops, or you stop it with Ctrl+C: log in again, or run finish-setup"
+    trap 'code=$?; ((code == 0)) || echo "Not finished yet. Read the lines above, then run: finish-setup"' EXIT
+  fi
+  wait_for_internet
   if ! command -v gh >/dev/null || ! command -v git >/dev/null; then
     sudo pacman -Syu --needed --noconfirm git github-cli
   fi
   if ! gh auth status >/dev/null 2>&1; then
-    echo "Open the link on your phone and type in the code."
+    echo; printf '%s\n' "Log in to GitHub: press Enter twice, then open github.com/login/device on your phone" \
+      "and type in the code from this screen. It can't open a browser here, that is normal."
     gh auth login --hostname github.com --git-protocol https --web </dev/tty
   fi
   if [[ -d "$target/.git" ]]; then
@@ -66,7 +119,19 @@ install_rest() {
   else
     gh repo clone "$repo" "$target"
   fi
-  exec "$target/setup/install.sh" "$@" </dev/tty
+  "$target/setup/install.sh" "${options[@]}" </dev/tty
+  if [[ -f "$saved" ]]; then
+    sudo rm -f "$hook" "$saved" "$self"
+    trap - EXIT
+    read -rp "Everything is installed. Press Enter to restart. " </dev/tty
+    systemctl reboot
+  fi
 }
 
-if [[ -d /run/archiso ]]; then install_base; else install_rest "$@"; fi
+if [[ "${1:-}" == --continue-at-login ]]; then
+  continue_at_login "${@:2}"
+elif [[ -d /run/archiso ]]; then
+  install_base "$@"
+else
+  install_rest "$@"
+fi
