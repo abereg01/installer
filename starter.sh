@@ -13,7 +13,7 @@ base_config() {
   "archinstall-language": "English",
   "audio_config": { "audio": "pipewire" },
   "bootloader_config": { "bootloader": "Limine", "uki": false, "removable": false },
-  "kernels": ["linux"],
+  "kernels": ["linux", "linux-lts"],
   "locale_config": { "kb_layout": "us", "sys_enc": "UTF-8", "sys_lang": "en_US.UTF-8" },
   "network_config": { "type": "nm" },
   "ntp": true,
